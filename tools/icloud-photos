@@ -9,7 +9,7 @@
 
 Uses icloudpd (https://github.com/icloud-photos-downloader/icloud_photos_downloader)
 with the settings that keep the most: original files byte-for-byte (full-resolution
-HEIC with all EXIF/GPS), edited versions alongside, every Live Photo's motion clip
+HEIC with all EXIF/GPS), edited photos alongside, every Live Photo's motion clip
 under the same name as its photo, and an XMP sidecar per file with what only iCloud
 knows (locations/dates changed in Photos, captions, keywords, favourites).
 
@@ -19,6 +19,8 @@ Settings live in ~/.config/icloud-photos/config.json (written by `login`).
 import argparse
 import collections
 import fcntl
+import filecmp
+import glob
 import json
 import os
 import queue
@@ -55,6 +57,11 @@ DOWNLOAD_FLAGS = [
 # Ask on the console only, so the password is never stored anywhere.
 AUTH_FLAGS = ["--password-provider", "console", "--mfa-provider", "console"]
 
+# Older versions can't sign in (Apple changed that in December 2026), save
+# cut-off downloads as if they were whole (before 1.35.0), and trip over photos
+# the iPhone hasn't finished uploading (before 1.36.1).
+MIN_ICLOUDPD = (1, 36, 2)
+
 MAX_PASSES = 4
 # A pass that prints nothing and grows no .part file for this long is stuck.
 STALL_SECONDS = 20 * 60
@@ -83,6 +90,14 @@ def icloudpd():
     return exe
 
 
+def check_version():
+    out = subprocess.run([icloudpd(), "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    m = re.search(r"version:(\d+)\.(\d+)\.(\d+)", out)
+    if m and tuple(map(int, m.groups())) < MIN_ICLOUDPD:
+        die(f"icloudpd {'.'.join(m.groups())} is too old: at least {'.'.join(map(str, MIN_ICLOUDPD))} is needed.\n"
+            "On Arch:  paru -S icloudpd-bin")
+
+
 def base_cmd(cfg, cookies=COOKIES):
     return [icloudpd(), "--username", cfg["apple_id"], "--cookie-directory", str(cookies), *AUTH_FLAGS]
 
@@ -90,6 +105,7 @@ def base_cmd(cfg, cookies=COOKIES):
 # ---------------------------------------------------------------- login
 
 def cmd_login(args):
+    check_version()
     cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
     apple_id = args.apple_id or cfg.get("apple_id") or input("Apple ID (email): ").strip()
     dest = Path(args.dest or cfg.get("dest") or DEFAULT_DEST).expanduser()
@@ -108,8 +124,8 @@ def cmd_login(args):
     print("  (icloudpd uses iCloud's web access, which those settings control.)\n")
     cfg = {"apple_id": apple_id, "dest": dest}
     # Interactive: icloudpd asks for the password and the 2FA code itself.
-    subprocess.run([*base_cmd(cfg), "--auth-only"])
-    if session_files():
+    signed_in = subprocess.run([*base_cmd(cfg), "--auth-only"]).returncode == 0
+    if signed_in and session_files():
         print("\nSigned in. Now run:  icloud-photos download")
     else:
         die("Sign-in did not complete.")
@@ -121,10 +137,14 @@ def session_files():
 
 # ---------------------------------------------------------------- download
 
+FILE_LINE = re.compile(r"(?:DEBUG|INFO)\s+(?:Downloaded (.+)|(.+) already exists)$")
+
+
 class Pass:
-    """Outcome of one icloudpd run, read from its log (its exit code is always 0)."""
+    """Outcome of one icloudpd run, read from its log and exit code."""
 
     def __init__(self):
+        self.exit_code = 0
         self.downloaded = 0
         self.failed = []
         self.need_login = False
@@ -139,14 +159,14 @@ class Pass:
 
     def feed(self, line):
         l = line.lower()
-        m = re.search(r"(?:DEBUG|INFO)\s+(?:Downloaded (.+)|(.+) already exists)$", line.rstrip())
+        m = FILE_LINE.search(line.rstrip())
         if m:
             self.last_path = m.group(1) or m.group(2)
+            self.downloaded += m.group(1) is not None
+            return
         if "zlib.error" in l or "xmp_sidecar.py" in l:
             self.sidecar_crash = True
-        if " downloaded " in l or l.startswith("downloaded "):
-            self.downloaded += 1
-        elif "could not download" in l:
+        if "could not download" in l:
             self.failed.append(line.strip())
         elif "private db access disabled" in l or "access_denied" in l and "private" in l:
             self.web_access_off = True
@@ -182,7 +202,7 @@ def run_logged(cmd, log, dest, echo=True, stop=None, live=None):
         # it); make sure Ctrl-C or an error here doesn't leave it running.
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait()
+        result.exit_code = proc.wait()
     return result
 
 
@@ -221,8 +241,11 @@ def watch(proc, lines, result, log, dest, echo, stop):
 
 def libraries(cfg):
     """PrimarySync plus any iCloud Shared Library the account belongs to."""
+    # In its own session, like every run but the login: with a terminal to
+    # hand, icloudpd would ask for the password here, where the two-factor code
+    # that follows can't be entered.
     out = subprocess.run([*base_cmd(cfg), "--list-libraries"], stdin=subprocess.DEVNULL,
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, start_new_session=True)
     names = [l.strip() for l in out.stdout.splitlines() if re.fullmatch(r"[A-Za-z]+Sync(-[\w-]+)?", l.strip())]
     if not names:
         tail = (out.stdout + out.stderr).strip().splitlines()[-5:]
@@ -245,6 +268,7 @@ then sign in again with:  icloud-photos login"""
 
 def cmd_download(args):
     cfg = load_config()
+    check_version()
     dest = cfg["dest"]
     if not (dest / MARKER).exists():
         die(f"{dest} is not there (is its drive mounted?). To start a new library there, run:  icloud-photos login")
@@ -274,6 +298,7 @@ def cmd_download(args):
         complete = download_media(cfg, targets, log, dest)
         if not args.no_sidecars:
             write_sidecars(cfg, targets, log, dest)
+        name_edits(dest)
     if not complete:
         sys.exit(1)
     if args.parallel > 1:
@@ -288,7 +313,7 @@ def plan_windows(cfg, lib, folder, extra, chunks):
     Returns [(first_day, last_day, files)], biggest first."""
     cmd = [*base_cmd(cfg), *DOWNLOAD_FLAGS, "--log-level", "info", "--directory", str(folder),
            "--library", lib, *extra, "--only-print-filenames"]
-    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True)
     probe = Pass()
     for line in out.stderr.splitlines():
         probe.feed(line)
@@ -422,7 +447,7 @@ def download_media(cfg, targets, log, dest):
         got = sum(p.downloaded for p in passes)
         failed = [f for p in passes for f in p.failed]
         total += got
-        unsure = any(p.indexing or p.stalled or p.errors for p in passes)
+        unsure = any(p.indexing or p.stalled or p.errors or p.exit_code for p in passes)
         print(f"  → {got} files downloaded, {len(failed)} failed\n")
         # A pass that found nothing new and had no trouble means we're done.
         # Anything else gets another pass: icloudpd tries each file once,
@@ -485,6 +510,28 @@ def write_sidecars(cfg, targets, log, dest):
         print("  Done.")
 
 
+# The id in an edited copy's name, IMG_1234_QVRmWmV-adjusted.HEIC.
+EDIT_ID = re.compile(r"_[^_/]{7}(?=-adjusted\.[^/]+$)")
+
+
+def name_edits(dest):
+    """icloudpd put no id in the names of edited copies until 1.33.0. A library
+    from before then keeps its own style, IMG_1234-adjusted.HEIC: the new ones
+    are renamed to match. That makes icloudpd fetch them again on every run,
+    which is cheap, as few photos are edited. If the plain name already belongs
+    to a different edit, the id stays."""
+    edits = [p for p in dest.rglob("*-adjusted.*") if p.suffix.lower() != ".xmp"]
+    if all(EDIT_ID.search(p.name) for p in edits):
+        return
+    for p in edits:
+        plain = p.with_name(EDIT_ID.sub("", p.name))
+        if plain != p and (not plain.exists() or filecmp.cmp(p, plain, shallow=False)):
+            p.replace(plain)
+            sidecar = p.with_name(p.name + ".xmp")
+            if sidecar.exists():
+                sidecar.replace(plain.with_name(plain.name + ".xmp"))
+
+
 def iso(epoch):
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
@@ -497,9 +544,10 @@ def locate(logged, folder):
     if "..." not in logged:
         p = Path(logged)
         return p if p.exists() else None
-    tail = logged.split("...", 1)[1]
-    name = Path(tail).name
-    matches = [p for p in folder.rglob(name) if str(p).endswith(tail)] if name else []
+    head, tail = logged.split("...", 1)
+    # A long name can itself be cut, so this may be only the end of it.
+    name = glob.escape(Path(tail).name)
+    matches = [p for p in folder.rglob("*" + name) if str(p).startswith(head) and str(p).endswith(tail)] if name else []
     return matches[0] if len(matches) == 1 else None
 
 
@@ -579,19 +627,35 @@ def cmd_verify(args):
     sys.exit(0 if verify(load_config()) else 1)
 
 
-def library_size(dest):
-    """How many photos and videos iCloud reported for the main library in the
-    most recent full (unfiltered) download pass."""
-    total = None
+def last_listing(dest):
+    """What iCloud held at the last download: its date, how many photos and
+    videos iCloud counted, how many of them are on disk, and as how many different
+    ones. Read from the newest full sidecar pass, which goes through everything in
+    iCloud and logs each file."""
+    when, expected, files = None, None, []
     for log in sorted((dest / ".icloud-photos-logs").glob("*.log")):
-        cmd = ""
+        full = False
         for line in open(log, errors="replace"):
             if line.startswith("$ "):
-                cmd = line
-            m = re.search(r"Downloading (\d+) ", line)
-            if m and "--skip-created" not in cmd and "--album" not in cmd and "PrimarySync" in cmd:
-                total = int(m.group(1))
-    return total
+                full = "--xmp-sidecar" in line and "PrimarySync" in line and not re.search("--skip-created|--album", line)
+            elif full and (m := re.search(r"Downloading (\d+|the first) ", line)):
+                when, expected, files = log.name[:10], 1 if m[1] == "the first" else int(m[1]), []
+            elif full and (m := FILE_LINE.search(line.rstrip())):
+                files.append(m[1] or m[2])
+    # An item is there when all its files are: they share one name stem. Two
+    # items can share their files (a duplicate made in Photos), and then each
+    # file is logged twice. An edited copy alone isn't the photo.
+    copies, gone = collections.defaultdict(int), set()
+    for name, n in collections.Counter(files).items():
+        p = locate(name, dest) or locate(EDIT_ID.sub("", name), dest)
+        folder, stem = item_key(p or Path(name))
+        day = str(folder)[-10:]  # the log may have shortened what comes before the date
+        if p is None:
+            gone.add((day, stem.removesuffix("-adjusted")))
+        elif not stem.endswith("-adjusted"):
+            copies[day, stem] = max(copies[day, stem], n)
+    there = [n for key, n in copies.items() if key not in gone]
+    return when, expected, sum(there), len(there)
 
 
 def item_key(p):
@@ -657,11 +721,13 @@ def verify(cfg):
         merged |= {Path(line.split("\t")[1]) for line in open(manifest) if not line.startswith("#")}
     main = [p for p in photos + videos if p.relative_to(dest).parts[0] not in ("Shared Library", "Hidden")]
     items = {item_key(p) for p in main if p not in merged and not p.stem.lower().endswith("-adjusted")}
-    expected = library_size(dest)
-    missing = expected is not None and len(items) < expected
+    when, expected, present, distinct = last_listing(dest)
+    missing = expected is not None and present < expected
     if expected is not None:
-        print(f"\nIn iCloud: {expected:,} photos and videos.  On disk: {len(items):,}."
-              + ("  ✓" if not missing else f"  {expected - len(items):,} missing."))
+        print(f"\nIn iCloud on {when}: {expected:,} photos and videos.  Of those on disk: {present:,}."
+              + ("  ✓" if not missing else f"  {expected - present:,} missing."))
+        if not missing and len(items) > distinct:
+            print(f"Plus {len(items) - distinct:,} that weren't in iCloud any more.")
     if merged:
         print(f"Plus {len({item_key(p) for p in merged}):,} photos and videos copied in from elsewhere (not in iCloud).")
     ok = not (partial or problems or missing)

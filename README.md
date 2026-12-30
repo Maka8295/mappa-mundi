@@ -148,10 +148,21 @@ Photos API. It saves:
 - **Shared Library:** the iCloud Shared Library too, if you're in one, under
   `Shared Library/`.
 
+It doesn't save these, so keep them on the iPhone or save them another way:
+
+- **Edited videos:** only the original is saved; icloudpd can't get the edited
+  version ([#910](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/910)).
+- **Edited Live Photo clips:** the edited photo is saved, but the clip only as
+  the original.
+- **Bursts:** only the main photo. iCloud's web access doesn't offer the other
+  frames ([#758](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/758)).
+
 One-time setup:
 
 1. Install icloudpd: `paru -S icloudpd-bin`. It's the official release
-   binary, packaged in the AUR.
+   binary, packaged in the AUR. Version 1.36.2 or newer is needed: older ones
+   can't sign in since Apple changed that in December 2026, and can save
+   cut-off files as if they were whole.
 2. On the iPhone, under *Settings → [your name] → iCloud*:
    - turn **Access iCloud Data on the Web** on;
    - turn **Advanced Data Protection** off. icloudpd can't read an
@@ -174,18 +185,21 @@ tools/icloud-photos status     # login age, last run
 mappa-mundi ~/ssd/icloud-photos
 ```
 
-The wrapper also handles icloudpd 1.32.3's known problems:
+The wrapper also deals with icloudpd's weak spots:
 
-- **Exit status:** icloudpd reports success even when it fails, so the
-  wrapper reads its log instead.
+- **Exit status:** icloudpd can report success when single files failed, so
+  the wrapper reads its log too.
 - **Failed files:** icloudpd tries each file only once, and iCloud
   sometimes ends a listing early. The wrapper keeps running passes until one
   finds nothing new.
 - **Hangs:** stalled runs are killed after 20 quiet minutes and restarted.
-- **Sidecar crash:** icloudpd crashes on some edited photos while writing
-  their sidecar (issue #1063), and would get stuck on the same photo on every
+- **Sidecar crash:** icloudpd used to crash on some edited photos while
+  writing their sidecar (issue #1063), and got stuck on the same photo on every
   run. Sidecars are therefore written in a separate pass that steps around
   any photo it crashes on, and lists them.
+- **Edited copies:** since 1.33.0 icloudpd names them
+  `IMG_1234_QVRmWmV-adjusted.HEIC`, before that `IMG_1234-adjusted.HEIC`. A
+  library with the older names keeps them, also for new photos.
 - **Truncated videos:** very large videos can be cut short (issue #1311).
   `verify` checks each HEIC/MOV/MP4's container structure, probes videos
   with ffprobe, and decodes the end of large ones.
@@ -196,8 +210,9 @@ icloudpd downloads one file at a time, and Apple's per-file delay, not your
 connection, sets the pace. `--parallel N` lists what's missing, splits it into
 date ranges and runs N icloudpd processes at once, each with its own copy of
 the session. A normal pass then confirms nothing was missed, followed by the
-sidecars and `verify`, which also compares the number of photos on disk with
-iCloud's count. Only one `download` can run per library at a time.
+sidecars and `verify`, which also checks that everything iCloud listed at the
+last download is on disk. Photos you have since deleted from iCloud stay in the
+library. Only one `download` can run per library at a time.
 
 `--hidden` also downloads the Hidden album (into `Hidden/`). The naming options
 are fixed on purpose: changing them later makes icloudpd download everything

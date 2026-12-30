@@ -122,7 +122,7 @@ system libraries.
 | Service | Used by | Terms |
 | --- | --- | --- |
 | Protomaps daily planet build (`build.protomaps.com`), read with HTTP range requests | `tools/street-maps` | OpenStreetMap data, ODbL. The app shows "© OpenStreetMap" on the map |
-| Apple iCloud Photos | `tools/icloud-photos`, through icloudpd 1.32.3 (installed separately, e.g. `paru -S icloudpd-bin`) | Your own account. The Apple password is never stored; icloudpd keeps a session cookie |
+| Apple iCloud Photos | `tools/icloud-photos`, through icloudpd 1.36.2 or newer (installed separately, e.g. `paru -S icloudpd-bin`) | Your own account. The Apple password is never stored; icloudpd keeps a session cookie |
 | Natural Earth GeoJSON (GitHub: nvkelso/natural-earth-vector) | Only when rebuilding `basemap.bin` | Public domain |
 
 ### 2.9 The project's own licence
@@ -284,6 +284,13 @@ third-party notices: `cargo about` can generate them.
   - A planning pass splits the library into date windows, and one icloudpd
     worker runs per window, each with its own copy of the session cookie.
   - A final sequential pass catches anything missed, then `verify` runs.
+- **Completeness.** `verify` takes the list of what iCloud holds from the log of
+  the last sidecar pass, which names every file, and looks each one up on disk.
+  Comparing totals isn't enough: the library also keeps photos that were
+  deleted from iCloud.
+- **Apple's checksum.** iCloud's `fileChecksum` is the byte 0x01 followed by
+  the SHA-1 of `com.apple.XattrObjectSalt\0com.apple.DataObjectSalt\0` and the
+  file's contents. icloudpd doesn't check it, only the size (since 1.35.0).
 - **Lock.** An fcntl lock (`.icloud-photos.lock`) stops two runs at once.
 - **Verify.** It checks each file by its content, not its extension:
   - **JPEG:** the end marker is present.
